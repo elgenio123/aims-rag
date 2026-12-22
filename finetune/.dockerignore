@@ -1,4 +1,6 @@
 *
 !requirements.txt
 !train.py
-!smoke.py
+!export_model.py
+!metrics.py
+!compare.py

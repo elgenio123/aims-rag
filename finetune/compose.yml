@@ -1,12 +1,13 @@
-name: aims-rag-finetune
+name: aims-rag-training
 
 x-runtime: &runtime
   image: aims-rag-finetune:local
-  build: .
+  build:
+    context: .
+    target: train
   user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
   environment:
     HOME: /cache
-    # PyTorch looks up a username even when the numeric UID has no passwd entry.
     LOGNAME: finetune
     HF_HOME: /cache/huggingface
     HF_HUB_DISABLE_TELEMETRY: "1"
@@ -14,11 +15,14 @@ x-runtime: &runtime
     NVIDIA_VISIBLE_DEVICES: void
     MODEL_ID: "${MODEL_ID}"
     MODEL_REVISION: "${MODEL_REVISION}"
-    ADAPTER_NAME: "${ADAPTER_NAME}"
 
 services:
   check:
     <<: *runtime
+    image: aims-rag-exporter:local
+    build:
+      context: .
+      target: export
     entrypoint: ["python3", "train.py"]
     volumes:
       - ../data/finetune:/dataset:ro
@@ -35,47 +39,25 @@ services:
       - ./cache:/cache
       - "./artifacts/${ADAPTER_NAME}/${RUN_NAME:-full}:/run-output"
 
-  serve:
+  export:
     <<: *runtime
-    devices:
-      - nvidia.com/gpu=0
-    shm_size: 1gb
-    ports:
-      - "127.0.0.1:${VLLM_PORT:-8001}:8000"
+    image: aims-rag-exporter:local
+    build:
+      context: .
+      target: export
+    entrypoint: ["python3", "export_model.py"]
     volumes:
-      - ../data/finetune:/dataset:ro
       - ./cache:/cache
       - "./artifacts/${ADAPTER_NAME}/${RUN_NAME:-full}/adapter:/adapter:ro"
-    command:
-      - --host
-      - "0.0.0.0"
-      - --model
-      - "${MODEL_ID}"
-      - --revision
-      - "${MODEL_REVISION}"
-      - --tokenizer
-      - /adapter
-      - --served-model-name
-      - "${ADAPTER_NAME}-base"
-      - --enable-lora
-      - --lora-modules
-      - '{"name":"${ADAPTER_NAME}","path":"/adapter","base_model_name":"${MODEL_ID}"}'
-      - --max-lora-rank
-      - "8"
-      - --max-model-len
-      - "${VLLM_MAX_MODEL_LEN:-1536}"
-      - --max-num-batched-tokens
-      - "${VLLM_MAX_MODEL_LEN:-1536}"
-      - --max-num-seqs
-      - "1"
-      - --gpu-memory-utilization
-      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.86}"
-      - --dtype
-      - bfloat16
-      - --enforce-eager
-    healthcheck:
-      test: ["CMD", "python3", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
-      interval: 5s
-      timeout: 4s
-      retries: 6
-      start_period: 5m
+      - "${EXPORT_WORK_DIR:-./artifacts}:/export"
+
+  report:
+    image: aims-rag-report:local
+    build:
+      context: .
+      target: report
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    environment:
+      MPLCONFIGDIR: /tmp/matplotlib
+    volumes:
+      - ./artifacts:/artifacts

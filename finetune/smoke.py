@@ -8,7 +8,7 @@ from urllib.request import Request, urlopen
 from train import read_messages
 
 FALLBACK = "The information is not available in the current documents."
-API = "http://127.0.0.1:8000/v1"
+API = "http://127.0.0.1:11434/v1"
 
 
 def api(path, body=None):
@@ -20,7 +20,7 @@ def api(path, body=None):
 
 def main():
     adapter = os.environ["ADAPTER_NAME"]
-    model_ids = {model["id"] for model in api("/models")["data"]}
+    model_ids = {model["id"].removesuffix(":latest") for model in api("/models")["data"]}
     if adapter not in model_ids:
         raise SystemExit(f"{adapter} was not registered. Loaded models: {sorted(model_ids)}")
 

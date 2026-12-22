@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import random
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -57,7 +58,12 @@ def encode_split(path, tokenizer, max_length):
         ]
         if all(label == MASKED_LABEL for label in labels):
             raise ValueError(f"{location}: No trainable assistant tokens")
-        rows.append({"input_ids": ids, "labels": labels})
+        rows.append({
+            "input_ids": ids,
+            "labels": labels,
+            "prompt_ids": tokenizer(prompt, add_special_tokens=False)["input_ids"],
+            "reference": messages[-1]["content"],
+        })
         longest = max(longest, len(ids))
     if not rows:
         raise ValueError(f"{path}: Dataset is empty")
@@ -73,6 +79,9 @@ def main():
     parser.add_argument("--max-steps", type=int, default=-1)
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--eval-limit", type=int, help="Limit evaluation rows for a short test")
+    parser.add_argument("--eval-steps", type=int, default=50, help="Optimizer steps between evaluations")
+    parser.add_argument("--generation-eval-samples", type=int, default=24)
+    parser.add_argument("--generation-max-new-tokens", type=int, default=192)
     parser.add_argument("--resume", action="store_true", help="Resume the latest checkpoint")
     args = parser.parse_args()
     if args.max_length < 2 or args.epochs <= 0 or args.grad_accum < 1:
@@ -81,6 +90,8 @@ def main():
         parser.error("Use a positive --max-steps or -1 to train by epoch")
     if args.eval_limit is not None and args.eval_limit < 1:
         parser.error("Use a positive --eval-limit")
+    if min(args.eval_steps, args.generation_eval_samples, args.generation_max_new_tokens) < 1:
+        parser.error("Evaluation intervals, sample counts and generation lengths must be positive")
 
     import torch
     from transformers import AutoTokenizer
@@ -107,6 +118,7 @@ def main():
         set_seed,
     )
     from transformers.trainer_utils import get_last_checkpoint
+    from metrics import load_bert_scorer, score_answers
 
     adapter_dir = OUTPUT_DIR / "adapter"
     checkpoints = OUTPUT_DIR / "checkpoints"
@@ -116,6 +128,7 @@ def main():
     if args.resume != bool(checkpoint):
         parser.error("Use --resume with an existing checkpoint or set a new RUN_NAME.")
 
+    bert_scorer = load_bert_scorer()
     free, total = torch.cuda.mem_get_info()
     print(f"GPU: {torch.cuda.get_device_name()} ({free / 2**30:.2f}/{total / 2**30:.2f} GiB free)")
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
@@ -165,7 +178,37 @@ def main():
             ),
         }
 
-    trainer = Trainer(
+    validation = val_rows[:args.eval_limit]
+    sample_size = min(len(validation), args.generation_eval_samples)
+    validation_sample = random.Random(42).sample(validation, sample_size)
+
+    class GroundedTrainer(Trainer):
+        def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval", *, final=False):
+            rows = validation if final else validation_sample
+            dataset = eval_dataset if eval_dataset is not None else rows
+            metrics = super().evaluate(dataset, ignore_keys, metric_key_prefix)
+            predictions = []
+            with torch.inference_mode():
+                for row in rows:
+                    prompt = torch.tensor([row["prompt_ids"]], device=self.model.device)
+                    tokens = self.model.generate(
+                        input_ids=prompt,
+                        attention_mask=torch.ones_like(prompt),
+                        max_new_tokens=args.generation_max_new_tokens,
+                        do_sample=False,
+                        temperature=1.0,
+                        top_p=1.0,
+                        top_k=50,
+                        use_cache=True,
+                        pad_token_id=tokenizer.pad_token_id,
+                    )
+                    predictions.append(tokenizer.decode(tokens[0, prompt.shape[1]:], skip_special_tokens=True))
+            generated_scores = score_answers(predictions, [row["reference"] for row in rows], bert_scorer)
+            result = {f"{metric_key_prefix}_{name}": value for name, value in generated_scores.items()}
+            self.log({name: round(value, 4) for name, value in result.items()})
+            return {**metrics, **result}
+
+    trainer = GroundedTrainer(
         model=model,
         args=TrainingArguments(
             output_dir=str(checkpoints),
@@ -182,6 +225,8 @@ def main():
             warmup_ratio=0.05,
             optim="paged_adamw_8bit",
             logging_steps=10,
+            eval_strategy="steps",
+            eval_steps=args.eval_steps,
             save_steps=50,
             save_total_limit=2,
             prediction_loss_only=True,
@@ -190,18 +235,21 @@ def main():
             seed=42,
         ),
         train_dataset=train_rows,
-        eval_dataset=val_rows[:args.eval_limit],
+        eval_dataset=validation,
         data_collator=collate,
         processing_class=tokenizer,
     )
     trainer.train(resume_from_checkpoint=checkpoint)
-    eval_metrics = trainer.evaluate()
+    eval_metrics = trainer.evaluate(metric_key_prefix="final", final=True)
     with TemporaryDirectory(dir=OUTPUT_DIR) as temp:
         staging = Path(temp) / "adapter"
         model.save_pretrained(staging, safe_serialization=True)
         tokenizer.save_pretrained(staging)
         (staging / "eval_metrics.json").write_text(
             json.dumps(eval_metrics, indent=2) + "\n", encoding="utf-8"
+        )
+        (staging / "training_history.json").write_text(
+            json.dumps(trainer.state.log_history, indent=2) + "\n", encoding="utf-8"
         )
         staging.rename(adapter_dir)
     print(f"Saved adapter to {adapter_dir}")

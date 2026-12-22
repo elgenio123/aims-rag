@@ -1,0 +1,26 @@
+name: aims-rag-finetune
+
+services:
+  serve:
+    image: alpine/ollama:0.40.25@sha256:7de3b6f4ff618a6002504219c42baa6155ea774793635577b77daf31f76a294a
+    command: ["serve"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${OLLAMA_PORT:-8001}:11434"
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_MODELS: /ollama-models
+      OLLAMA_NO_CLOUD: "true"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - models:/ollama-models
+      - "${OLLAMA_MODEL_DIR:-./models}:/import:ro"
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  models:
